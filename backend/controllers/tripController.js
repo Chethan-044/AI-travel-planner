@@ -2,79 +2,44 @@ const Trip = require('../models/Trip');
 const Itinerary = require('../models/Itinerary');
 const GeminiAI = require('../utils/geminiAI');
 const GeocodingService = require('../utils/geocoding');
+const PlacesService = require('../utils/placesService');
 const { validationResult } = require('express-validator');
+
+const placesService = new PlacesService();
 
 // Helper function to ensure nearbyPlaces is properly formatted
 function ensureNearbyPlacesArray(nearbyPlaces) {
   if (!nearbyPlaces) return [];
-  
-  // If it's already an array, return it
+
   if (Array.isArray(nearbyPlaces)) {
     return nearbyPlaces.map(place => {
       if (typeof place === 'string') {
-        return {
-          name: place,
-          type: 'place',
-          description: 'Nearby place to visit',
-          distance: '1 km'
-        };
+        return { name: place, type: 'place', description: 'Nearby place to visit', distance: '1 km', openHours: '', mustTry: '' };
       }
       if (typeof place === 'object' && place !== null) {
         return {
           name: place.name || 'Place',
           type: place.type || 'attraction',
           description: place.description || 'Nearby attraction',
-          distance: place.distance || '1 km'
+          distance: place.distance || '1 km',
+          openHours: place.openHours || '',
+          mustTry: place.mustTry || ''
         };
       }
-      return {
-        name: 'Place',
-        type: 'attraction',
-        description: 'Nearby place to visit',
-        distance: '1 km'
-      };
+      return { name: 'Place', type: 'attraction', description: 'Nearby place to visit', distance: '1 km', openHours: '', mustTry: '' };
     });
   }
-  
-  // If it's a string that looks like an array, try to parse it
+
   if (typeof nearbyPlaces === 'string') {
     try {
-      // Remove any weird formatting
       const cleaned = nearbyPlaces.replace(/\\n/g, '').replace(/\\'/g, "'").trim();
-      // Try to parse as JSON
       const parsed = JSON.parse(cleaned);
-      if (Array.isArray(parsed)) {
-        return parsed;
-      }
+      if (Array.isArray(parsed)) return parsed;
     } catch (e) {
       console.log('Could not parse nearbyPlaces string as JSON:', e.message);
-      // If it looks like an array string but not JSON, try to extract
-      if (nearbyPlaces.includes('[') && nearbyPlaces.includes(']')) {
-        // Extract content between brackets
-        const match = nearbyPlaces.match(/\[(.*?)\]/s);
-        if (match) {
-          const content = match[1];
-          // Simple parsing for array-like strings
-          const items = content.split('},').map(item => {
-            const nameMatch = item.match(/name:\s*['"](.*?)['"]/);
-            const typeMatch = item.match(/type:\s*['"](.*?)['"]/);
-            const descMatch = item.match(/description:\s*['"](.*?)['"]/);
-            const distMatch = item.match(/distance:\s*['"](.*?)['"]/);
-            
-            return {
-              name: nameMatch ? nameMatch[1] : 'Place',
-              type: typeMatch ? typeMatch[1] : 'attraction',
-              description: descMatch ? descMatch[1] : 'Nearby place',
-              distance: distMatch ? distMatch[1] : '1 km'
-            };
-          });
-          return items.filter(item => item.name);
-        }
-      }
     }
   }
-  
-  // Default to empty array
+
   return [];
 }
 
@@ -127,10 +92,26 @@ exports.createTrip = async (req, res) => {
     await trip.save();
     console.log('✅ Trip saved with ID:', trip._id);
 
-    // Generate itinerary using AI
-    console.log('Generating AI itinerary...');
+    // Fetch real places from OpenStreetMap (free, no API key)
+    console.log('🗺️ Fetching real places from OpenStreetMap for:', destination);
+    let realPlacesData = null;
+    try {
+      realPlacesData = await placesService.fetchDestinationData(destination, budget / days);
+      if (realPlacesData) {
+        console.log('✅ Real places fetched:', {
+          attractions: realPlacesData.touristAttractions?.length || 0,
+          hotels: realPlacesData.hotels?.length || 0,
+          restaurants: realPlacesData.restaurants?.length || 0
+        });
+      }
+    } catch (placesError) {
+      console.warn('⚠️ Could not fetch real places, continuing without:', placesError.message);
+    }
+
+    // Generate itinerary using AI (with real places data injected)
+    console.log('🤖 Generating AI itinerary...');
     let itineraryData;
-    
+
     try {
       itineraryData = await geminiAI.generateItinerary({
         source,
@@ -141,11 +122,10 @@ exports.createTrip = async (req, res) => {
         budget,
         members,
         preferences: preferences || ''
-      });
+      }, realPlacesData);
       console.log('✅ AI itinerary generated successfully');
     } catch (aiError) {
       console.error('❌ AI itinerary generation error:', aiError.message);
-      // Use fallback if AI fails
       itineraryData = geminiAI.createFallbackItinerary({
         source,
         destination,
@@ -155,13 +135,13 @@ exports.createTrip = async (req, res) => {
         budget,
         members,
         preferences: preferences || ''
-      });
+      }, realPlacesData);
       console.log('✅ Using fallback itinerary');
     }
 
     // Validate and clean itinerary data BEFORE saving
     console.log('Validating and cleaning itinerary data...');
-    
+
     if (!itineraryData.days || !Array.isArray(itineraryData.days)) {
       console.error('❌ Invalid itinerary data: days array missing');
       itineraryData.days = [];
@@ -182,12 +162,13 @@ exports.createTrip = async (req, res) => {
           nearbyPlaces: [],
           notes: `Day ${itineraryData.days.length + 1}`
         };
-        
+
         const newDay = {
-          ...JSON.parse(JSON.stringify(lastDay)), // Deep clone
+          ...JSON.parse(JSON.stringify(lastDay)),
           day: itineraryData.days.length + 1,
-          date: new Date(new Date(startDate).setDate(new Date(startDate).getDate() + itineraryData.days.length))
-            .toISOString().split('T')[0]
+          date: new Date(new Date(startDate).setDate(
+            new Date(startDate).getDate() + itineraryData.days.length
+          )).toISOString().split('T')[0]
         };
         itineraryData.days.push(newDay);
       }
@@ -195,88 +176,73 @@ exports.createTrip = async (req, res) => {
 
     // Clean each day's data
     itineraryData.days.forEach((day, index) => {
-      // Ensure day number is correct
       day.day = index + 1;
-      
-      // Ensure date is set
+
       if (!day.date) {
         const dayDate = new Date(startDate);
         dayDate.setDate(dayDate.getDate() + index);
         day.date = dayDate.toISOString().split('T')[0];
       }
-      
-      // Ensure activities is an array
+
       if (!Array.isArray(day.activities)) {
-        console.log(`Day ${day.day}: activities not an array, setting to empty`);
         day.activities = [];
       }
-      
-      // Clean activities - ensure each is an object
+
       day.activities = day.activities.map((activity, actIndex) => {
+        const defaultTime = ['09:00 AM', '11:00 AM', '01:00 PM', '03:00 PM', '07:00 PM'][actIndex] || '12:00 PM';
         if (typeof activity === 'string') {
-          return {
-            time: actIndex === 0 ? '09:00 AM' : 
-                  actIndex === 1 ? '11:00 AM' : 
-                  actIndex === 2 ? '01:00 PM' : 
-                  actIndex === 3 ? '03:00 PM' : '07:00 PM',
-            description: activity,
-            location: destination
-          };
+          return { time: defaultTime, title: activity.split(' ').slice(0, 5).join(' '), description: activity, location: destination, category: 'sightseeing', estimatedCost: 'Varies', duration: '1-2 hours', tips: '' };
         }
         if (typeof activity === 'object' && activity !== null) {
           return {
-            time: activity.time || (actIndex === 0 ? '09:00 AM' : 
-                   actIndex === 1 ? '11:00 AM' : 
-                   actIndex === 2 ? '01:00 PM' : 
-                   actIndex === 3 ? '03:00 PM' : '07:00 PM'),
+            time: activity.time || defaultTime,
+            title: activity.title || activity.description?.split('.')[0] || `Activity ${actIndex + 1}`,
             description: activity.description || `Activity ${actIndex + 1}`,
-            location: activity.location || destination
+            location: activity.location || destination,
+            category: activity.category || 'sightseeing',
+            estimatedCost: activity.estimatedCost || 'Varies',
+            duration: activity.duration || '1-2 hours',
+            tips: activity.tips || ''
           };
         }
-        return {
-          time: actIndex === 0 ? '09:00 AM' : 
-                actIndex === 1 ? '11:00 AM' : 
-                actIndex === 2 ? '01:00 PM' : 
-                actIndex === 3 ? '03:00 PM' : '07:00 PM',
-          description: `Activity ${actIndex + 1}`,
-          location: destination
-        };
+        return { time: defaultTime, title: `Activity ${actIndex + 1}`, description: `Activity ${actIndex + 1}`, location: destination, category: 'sightseeing', estimatedCost: 'Varies', duration: '1-2 hours', tips: '' };
       });
-      
-      // Ensure hotelSuggestion exists and is an object
+
       if (!day.hotelSuggestion || typeof day.hotelSuggestion !== 'object') {
-        console.log(`Day ${day.day}: hotelSuggestion missing or invalid, creating default`);
         day.hotelSuggestion = {
           name: `${destination} Hotel`,
           address: 'Address to be determined',
           priceRange: budget > 2000 ? '$$$' : budget > 1000 ? '$$' : '$',
-          rating: 4.0
+          rating: 4.0,
+          highlight: 'Centrally located'
         };
       }
-      
-      // Ensure hotelSuggestion has all required fields
+
       day.hotelSuggestion = {
         name: day.hotelSuggestion.name || `${destination} Hotel`,
         address: day.hotelSuggestion.address || 'Address to be determined',
         priceRange: day.hotelSuggestion.priceRange || '$$',
-        rating: typeof day.hotelSuggestion.rating === 'number' ? day.hotelSuggestion.rating : 4.0
+        rating: typeof day.hotelSuggestion.rating === 'number' ? day.hotelSuggestion.rating : 4.0,
+        highlight: day.hotelSuggestion.highlight || 'Great location'
       };
-      
-      // FIXED: Use the helper function to ensure nearbyPlaces is an array
+
       day.nearbyPlaces = ensureNearbyPlacesArray(day.nearbyPlaces);
-      
-      // Ensure notes exists
+
       if (!day.notes) {
         day.notes = `Day ${day.day}: Enjoy your time in ${destination}!`;
       }
+
+      // Carry over new fields from AI if present
+      day.theme = day.theme || `Day ${day.day}`;
+      day.area = day.area || destination;
+      day.estimatedDailySpend = day.estimatedDailySpend || `$${Math.round(budget / days)}`;
     });
-    
+
     console.log('✅ Itinerary data cleaned and validated');
 
     // Save itinerary to database
     console.log('Saving itinerary to database...');
     const itineraryPromises = itineraryData.days.map(dayData => {
-      // Final validation before saving
       const itineraryDataToSave = {
         trip: trip._id,
         day: dayData.day,
@@ -284,24 +250,24 @@ exports.createTrip = async (req, res) => {
         activities: dayData.activities,
         hotelSuggestion: dayData.hotelSuggestion,
         nearbyPlaces: dayData.nearbyPlaces,
-        notes: dayData.notes
+        notes: dayData.notes,
+        theme: dayData.theme,
+        area: dayData.area,
+        estimatedDailySpend: dayData.estimatedDailySpend
       };
-      
-      // Log what we're saving for debugging
+
       console.log(`Saving day ${dayData.day}:`, {
         activitiesCount: itineraryDataToSave.activities.length,
         nearbyPlacesCount: itineraryDataToSave.nearbyPlaces.length,
-        nearbyPlacesType: Array.isArray(itineraryDataToSave.nearbyPlaces) ? 'array' : typeof itineraryDataToSave.nearbyPlaces
+        theme: itineraryDataToSave.theme
       });
-      
-      const itinerary = new Itinerary(itineraryDataToSave);
-      return itinerary.save();
+
+      return new Itinerary(itineraryDataToSave).save();
     });
 
     await Promise.all(itineraryPromises);
     console.log('✅ Itinerary saved successfully');
 
-    // Ensure summary exists
     if (!itineraryData.summary) {
       itineraryData.summary = {
         totalEstimatedCost: `$${budget}`,
@@ -310,7 +276,6 @@ exports.createTrip = async (req, res) => {
       };
     }
 
-    // Get complete trip with itinerary
     const completeTrip = await Trip.findById(trip._id);
     const itinerary = await Itinerary.find({ trip: trip._id }).sort('day');
 
@@ -324,30 +289,24 @@ exports.createTrip = async (req, res) => {
 
   } catch (error) {
     console.error('❌ Create Trip Error:', error);
-    
-    // Provide more specific error messages
+
     if (error.name === 'ValidationError') {
-      return res.status(400).json({ 
-        error: 'Validation Error', 
+      return res.status(400).json({
+        error: 'Validation Error',
         message: error.message,
-        details: error.errors 
+        details: error.errors
       });
     }
-    
+
     if (error.name === 'CastError') {
-      console.error('CastError details:', {
-        path: error.path,
-        value: error.value,
-        kind: error.kind
-      });
-      return res.status(400).json({ 
-        error: 'Data Type Error', 
+      return res.status(400).json({
+        error: 'Data Type Error',
         message: `Invalid data format for field: ${error.path}`,
-        field: error.path 
+        field: error.path
       });
     }
-    
-    res.status(500).json({ 
+
+    res.status(500).json({
       error: 'Failed to create trip',
       message: error.message || 'Internal server error',
       stack: process.env.NODE_ENV === 'development' ? error.stack : undefined
@@ -360,7 +319,6 @@ exports.getUserTrips = async (req, res) => {
     const trips = await Trip.find({ user: req.user._id })
       .sort('-createdAt')
       .populate('user', 'name email');
-
     res.json({ trips });
   } catch (error) {
     console.error(error);
@@ -371,22 +329,15 @@ exports.getUserTrips = async (req, res) => {
 exports.getTripDetails = async (req, res) => {
   try {
     const trip = await Trip.findById(req.params.id);
-    
-    if (!trip) {
-      return res.status(404).json({ error: 'Trip not found' });
-    }
 
-    // Check if user owns the trip
+    if (!trip) return res.status(404).json({ error: 'Trip not found' });
+
     if (trip.user.toString() !== req.user._id.toString()) {
       return res.status(403).json({ error: 'Not authorized' });
     }
 
     const itinerary = await Itinerary.find({ trip: trip._id }).sort('day');
-
-    res.json({
-      trip,
-      itinerary
-    });
+    res.json({ trip, itinerary });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Server error' });
@@ -396,20 +347,14 @@ exports.getTripDetails = async (req, res) => {
 exports.deleteTrip = async (req, res) => {
   try {
     const trip = await Trip.findById(req.params.id);
-    
-    if (!trip) {
-      return res.status(404).json({ error: 'Trip not found' });
-    }
 
-    // Check if user owns the trip
+    if (!trip) return res.status(404).json({ error: 'Trip not found' });
+
     if (trip.user.toString() !== req.user._id.toString()) {
       return res.status(403).json({ error: 'Not authorized' });
     }
 
-    // Delete associated itineraries
     await Itinerary.deleteMany({ trip: trip._id });
-    
-    // Delete trip
     await trip.deleteOne();
 
     res.json({ message: 'Trip deleted successfully' });
