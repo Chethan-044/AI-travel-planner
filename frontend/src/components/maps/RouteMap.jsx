@@ -43,7 +43,7 @@ const RouteMap = ({ source, destination, sourceCoords, destinationCoords }) => {
 
         let data;
         
-        // If coordinates are provided, use them directly
+        // If coordinates are provided, use them directly + fetch OSRM route
         if (sourceCoords && destinationCoords) {
           data = {
             source: {
@@ -57,6 +57,21 @@ const RouteMap = ({ source, destination, sourceCoords, destinationCoords }) => {
               formatted: destination
             }
           };
+
+          // Fetch actual road route from OSRM directly
+          try {
+            const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${sourceCoords.lng},${sourceCoords.lat};${destinationCoords.lng},${destinationCoords.lat}?overview=full&geometries=geojson`;
+            const osrmRes = await fetch(osrmUrl);
+            const osrmData = await osrmRes.json();
+            if (osrmData && osrmData.routes && osrmData.routes.length > 0) {
+              const route = osrmData.routes[0];
+              data.routeGeometry = route.geometry.coordinates.map(coord => [coord[1], coord[0]]);
+              data.distance = route.distance;
+              data.duration = route.duration;
+            }
+          } catch (osrmErr) {
+            console.warn('OSRM routing failed, using straight line:', osrmErr.message);
+          }
         } else if (source && destination) {
           // Otherwise fetch from API
           data = await mapService.getRoute(source, destination);
@@ -156,10 +171,21 @@ const RouteMap = ({ source, destination, sourceCoords, destinationCoords }) => {
     routeData.destination.lat,
     routeData.destination.lng
   );
-  const routeLine = [
-    [routeData.source.lat, routeData.source.lng],
-    [routeData.destination.lat, routeData.destination.lng]
-  ];
+  // Use actual road route geometry from OSRM if available, else fall back to straight line
+  const routeLine = routeData.routeGeometry && routeData.routeGeometry.length > 0
+    ? routeData.routeGeometry
+    : [
+        [routeData.source.lat, routeData.source.lng],
+        [routeData.destination.lat, routeData.destination.lng]
+      ];
+
+  // Use OSRM distance/duration if available, else fall back to Haversine estimate
+  const displayDistance = routeData.distance
+    ? (routeData.distance / 1000) // OSRM returns meters, convert to km
+    : distance;
+  const displayDuration = routeData.duration
+    ? (routeData.duration / 3600) // OSRM returns seconds, convert to hours
+    : (distance / 60); // rough estimate: 60 km/h average
 
   return (
     <motion.div
@@ -171,24 +197,18 @@ const RouteMap = ({ source, destination, sourceCoords, destinationCoords }) => {
       {/* Map Stats */}
       <div className="absolute top-4 left-4 right-4 z-10">
         <div className="bg-white/90 backdrop-blur-sm rounded-lg p-4 shadow-lg">
-          <div className="grid grid-cols-3 gap-4">
+          <div className="grid grid-cols-2 gap-4">
             <div className="text-center">
               <div className="text-lg font-bold text-blue-600">
-                {distance.toFixed(0)}
+                {displayDistance.toFixed(0)}
               </div>
               <div className="text-xs text-gray-600">Distance (km)</div>
             </div>
             <div className="text-center">
               <div className="text-lg font-bold text-green-600">
-                {(distance / 800).toFixed(1)}
+                {displayDuration.toFixed(1)}
               </div>
-              <div className="text-xs text-gray-600">Flight Time (hrs)</div>
-            </div>
-            <div className="text-center">
-              <div className="text-lg font-bold text-purple-600">
-                {routeData.source.components?.country_code?.toUpperCase() || '??'}
-              </div>
-              <div className="text-xs text-gray-600">Country Code</div>
+              <div className="text-xs text-gray-600">Drive Time (hrs)</div>
             </div>
           </div>
         </div>
@@ -239,25 +259,7 @@ const RouteMap = ({ source, destination, sourceCoords, destinationCoords }) => {
         />
       </MapContainer>
 
-      {/* Map Legend */}
-      <div className="absolute bottom-4 left-4 right-4 z-10">
-        <div className="bg-white/90 backdrop-blur-sm rounded-lg p-3 shadow-lg">
-          <div className="flex items-center justify-center space-x-6">
-            <div className="flex items-center space-x-2">
-              <div className="w-4 h-4 bg-blue-500 rounded-full"></div>
-              <span className="text-sm text-gray-700">Start</span>
-            </div>
-            <div className="flex items-center space-x-2">
-              <div className="w-4 h-4 bg-red-500 rounded-full"></div>
-              <span className="text-sm text-gray-700">Destination</span>
-            </div>
-            <div className="flex items-center space-x-2">
-              <div className="w-8 h-1 bg-blue-500"></div>
-              <span className="text-sm text-gray-700">Route</span>
-            </div>
-          </div>
-        </div>
-      </div>
+
     </motion.div>
   );
 };

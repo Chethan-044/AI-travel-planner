@@ -41,9 +41,32 @@ class GeocodingService {
         this.geocodeLocation(destination)
       ]);
 
+      // Fetch actual road route from OSRM (free, no API key needed)
+      let routeGeometry = null;
+      let distance = null;
+      let duration = null;
+
+      try {
+        const osrmUrl = `https://router.project-osrm.org/route/v1/driving/${sourceCoords.lng},${sourceCoords.lat};${destCoords.lng},${destCoords.lat}?overview=full&geometries=geojson`;
+        const routeResponse = await axios.get(osrmUrl);
+
+        if (routeResponse.data && routeResponse.data.routes && routeResponse.data.routes.length > 0) {
+          const route = routeResponse.data.routes[0];
+          // OSRM returns [lng, lat] — convert to [lat, lng] for Leaflet
+          routeGeometry = route.geometry.coordinates.map(coord => [coord[1], coord[0]]);
+          distance = route.distance; // meters
+          duration = route.duration; // seconds
+        }
+      } catch (osrmError) {
+        console.warn('OSRM routing failed, falling back to straight line:', osrmError.message);
+      }
+
       return {
         source: sourceCoords,
-        destination: destCoords
+        destination: destCoords,
+        routeGeometry,
+        distance,
+        duration
       };
     } catch (error) {
       throw error;
